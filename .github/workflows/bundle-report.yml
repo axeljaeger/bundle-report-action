@@ -1,0 +1,181 @@
+name: Bundle report
+
+# Reusable workflow, see README.md for how to call it. Builds the app with source maps, attaches an HTML report
+# about the bundle size to the workflow run and shows it on the pull request: the sizes in a comment, the report
+# in the Artifacts tab.
+on:
+  workflow_call:
+    inputs:
+      dist:
+        description: Directory with the built index.html
+        type: string
+        default: dist
+      stats:
+        description: JSON report of Sonda or stats file of the Angular CLI, written by the analyze command
+        type: string
+        default: dist/bundle-report.json
+      report:
+        description: HTML report of Sonda, written by the analyze command
+        type: string
+        default: dist/bundle-report.html
+      package-manager:
+        description: npm or pnpm. The version of pnpm comes from packageManager in package.json
+        type: string
+        default: npm
+      node-version:
+        description: Version of Node.js
+        type: string
+        default: "24"
+      install-command:
+        description: Installs the dependencies. Defaults to a clean install with the package manager
+        type: string
+        default: ""
+      build-command:
+        description: Builds the app like the published build. Defaults to the script "build"
+        type: string
+        default: ""
+      analyze-command:
+        description: Builds the app with source maps and writes stats and report. Defaults to the script "build:analyze"
+        type: string
+        default: ""
+
+concurrency:
+  group: bundle-report-action-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  report:
+    name: Measure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      DIST: ${{ inputs.dist }}
+      STATS: ${{ inputs.stats }}
+      REPORT: ${{ inputs.report }}
+      INSTALL: ${{ inputs.install-command || (inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile') || 'npm ci' }}
+      BUILD: ${{ inputs.build-command || format('{0} run build', inputs.package-manager) }}
+      ANALYZE: ${{ inputs.analyze-command || format('{0} run build:analyze', inputs.package-manager) }}
+    outputs:
+      report-url: ${{ steps.upload.outputs.artifact-url }}
+      report-name: ${{ steps.analyze.outputs.report-name }}
+      sizes: ${{ steps.sizes.outputs.sizes }}
+    steps:
+      # The scripts in the same version as this workflow
+      - name: Check out bundle-report-action
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: bundle-report-action
+          persist-credentials: false
+      - name: Move the scripts out of the way of the build
+        run: mv bundle-report-action "$RUNNER_TEMP/action"
+      # Checks out the merge of the pull request into the target branch, whose first parent is the target branch
+      - name: Check out repository code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v6
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+      - name: Install dependencies
+        run: bash -ec "$INSTALL"
+      - name: Build bundle report
+        id: analyze
+        run: |
+          bash -ec "$ANALYZE"
+          node "$RUNNER_TEMP/action/scripts/embed-report.mjs" "$REPORT"
+          mkdir "$RUNNER_TEMP/head"
+          cp "$REPORT" "$RUNNER_TEMP/head/"
+          cp "$STATS" "$RUNNER_TEMP/head/stats.json"
+          mv "$DIST" "$RUNNER_TEMP/head/analyzed"
+          echo "report-name=$(basename "$REPORT")" >> "$GITHUB_OUTPUT"
+      # Without zipping, the report opens directly in the browser
+      - name: Upload bundle report
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/head/${{ steps.analyze.outputs.report-name }}
+          archive: false
+          if-no-files-found: error
+      # The sizes are measured without source maps, like in the published build
+      - name: Build pull request
+        run: bash -ec "$BUILD"
+      # If the target branch does not build, the sizes are shown without a comparison
+      - name: Build target branch
+        continue-on-error: true
+        run: |
+          mkdir "$RUNNER_TEMP/base"
+          git worktree add "$RUNNER_TEMP/base/repo" HEAD^1
+          cd "$RUNNER_TEMP/base/repo"
+          bash -ec "$INSTALL"
+          (bash -ec "$ANALYZE" && cp "$STATS" ../stats.json && mv "$DIST" ../analyzed) ||
+            echo "No package sizes to compare with"
+          bash -ec "$BUILD"
+      - name: Compare sizes
+        id: sizes
+        run: |
+          {
+            echo "sizes<<END_OF_SIZES"
+            node "$RUNNER_TEMP/action/scripts/bundle-size.mjs" \
+              "$DIST" "$RUNNER_TEMP/head/analyzed" "$RUNNER_TEMP/head/stats.json" \
+              "$RUNNER_TEMP/base/repo/$DIST" "$RUNNER_TEMP/base/analyzed" "$RUNNER_TEMP/base/stats.json"
+            echo "END_OF_SIZES"
+          } >> "$GITHUB_OUTPUT"
+      - name: Write job summary
+        run: printf '%s\n\n[Open bundle report](%s)\n' "$SIZES" "$REPORT_URL" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SIZES: ${{ steps.sizes.outputs.sizes }}
+          REPORT_URL: ${{ steps.upload.outputs.artifact-url }}
+
+  # Runs separately, so that code from the pull request never gets write access
+  publish:
+    name: Publish
+    needs: report
+    # Pull requests from forks only get a read-only token
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPORT_NAME: ${{ needs.report.outputs.report-name }}
+    steps:
+      - name: Download bundle report
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.report.outputs.report-name }}
+      # The Artifacts tab is a public preview, which everyone has to enable under "Feature preview" to see it
+      - name: Show report in Artifacts tab
+        continue-on-error: true
+        run: |
+          jq -n --rawfile body "$REPORT_NAME" --arg commit "$HEAD_SHA" \
+            '{type: "embedded_html", body: $body, commit_oid: $commit}' |
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/artifacts/bundle-report" --input - --silent
+      - name: Create or update comment
+        run: |
+          marker="<!-- bundle-report -->"
+          body=$(printf '%s\n### Bundle size\n\n%s\n\n[Open bundle report](%s) · %s compared to `%s`' \
+            "$marker" "$SIZES" "$REPORT_URL" "$HEAD_SHA" "$BASE_REF")
+          comment_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" -f body="$body" --silent
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" --silent
+          fi
+        env:
+          SIZES: ${{ needs.report.outputs.sizes }}
+          REPORT_URL: ${{ needs.report.outputs.report-url }}
+          BASE_REF: ${{ github.base_ref }}
